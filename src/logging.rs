@@ -16,8 +16,9 @@
 //! never install a subscriber, only expose these entry points for apps to
 //! call once from main.
 
-use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::{layer::SubscriberExt, reload, util::SubscriberInitExt, EnvFilter};
 
@@ -27,6 +28,86 @@ pub fn miner_log_dir() -> PathBuf {
     std::env::current_dir()
         .map(|dir| dir.join("logs"))
         .unwrap_or_else(|_| PathBuf::from("logs"))
+}
+
+/// Size cap on the active `logs/miner.log` before it rotates. 100 MiB keeps
+/// well over a day of ordinary mining output (hashrate reports, shares,
+/// failover events) while bounding the worst case: a runaway log generator
+/// used to grow the file unboundedly (12.3 GB in one session, 2026-11-28).
+/// One `.1` backup is kept, so steady-state disk use is capped at ~2× the
+/// active file.
+pub const LOG_ROTATE_BYTES: u64 = 100 * 1024 * 1024;
+
+/// File handle for `logs/miner.log` that rotates to `logs/miner.log.1` when
+/// the active file reaches `cap` bytes: the current file is renamed to
+/// `miner.log.1` (any previous backup is dropped) and a fresh active file is
+/// opened. Writes serialize on the single non-blocking worker thread, so the
+/// plain `&mut self` io::Write impl is race-free in production.
+pub struct SizeCappedRotatingLog {
+    dir: PathBuf,
+    cap: u64,
+    file: Option<File>,
+    written: u64,
+}
+
+impl SizeCappedRotatingLog {
+    /// Open (or create) `dir/miner.log`, continuing the existing byte count
+    /// so a restart does not immediately re-trigger a rotation.
+    pub fn open(dir: &Path, cap: u64) -> io::Result<Self> {
+        let path = dir.join("miner.log");
+        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let written = file.metadata().map(|m| m.len()).unwrap_or(0);
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            cap,
+            file: Some(file),
+            written,
+        })
+    }
+
+    fn rotate(&mut self) {
+        // Close first (Windows refuses to rename an open file), then shift
+        // the backup aside. Any failure here is best-effort: fall through to
+        // truncating a fresh active file rather than losing the writer.
+        self.file = None;
+        let current = self.dir.join("miner.log");
+        let backup = self.dir.join("miner.log.1");
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::rename(&current, &backup).is_err() {
+            let _ = std::fs::remove_file(&current);
+        }
+        self.file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&current)
+            .ok();
+        self.written = 0;
+    }
+}
+
+impl Write for SizeCappedRotatingLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.file.is_none() || self.written + buf.len() as u64 > self.cap {
+            self.rotate();
+        }
+        // rotate() reopens best-effort; if it failed there is nowhere to
+        // write — surface a write error rather than panicking the worker.
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("log rotation failed to reopen miner.log"))?;
+        let n = file.write(buf)?;
+        self.written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if let Some(file) = self.file.as_mut() {
+            file.flush()
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Install the shared subscriber: an ansi-free file layer writing
@@ -43,7 +124,8 @@ pub fn init_file_only(
 ) -> reload::Handle<EnvFilter, tracing_subscriber::Registry> {
     let log_dir = miner_log_dir();
     std::fs::create_dir_all(&log_dir).ok();
-    let file_appender = tracing_appender::rolling::never(&log_dir, "miner.log");
+    let file_appender = SizeCappedRotatingLog::open(&log_dir, LOG_ROTATE_BYTES)
+        .expect("opening logs/miner.log must succeed once the directory exists");
     let (file_writer, _file_guard): (_, WorkerGuard) =
         tracing_appender::non_blocking(file_appender);
     // Leak the guard: the worker thread outlives main's stack frame.
@@ -161,5 +243,54 @@ mod win_vt {
         fn GetStdHandle(nStdHandle: i32) -> isize;
         fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
         fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+    }
+}
+
+#[cfg(test)]
+mod rotate_tests {
+    use super::*;
+
+    #[test]
+    fn rotates_at_cap_and_keeps_one_backup() {
+        let dir = std::env::temp_dir().join(format!("nexus-log-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut log = SizeCappedRotatingLog::open(&dir, 64).unwrap();
+
+        log.write_all(&[b'a'; 50]).unwrap();
+        assert_eq!(std::fs::read(dir.join("miner.log")).unwrap().len(), 50);
+        assert!(!dir.join("miner.log.1").exists());
+
+        // Second write would pass the cap: rotates first.
+        log.write_all(&[b'b'; 50]).unwrap();
+        assert_eq!(std::fs::read(dir.join("miner.log.1")).unwrap(), [b'a'; 50]);
+        assert_eq!(std::fs::read(dir.join("miner.log")).unwrap(), [b'b'; 50]);
+
+        // Third write rotates again, overwriting the previous backup.
+        log.write_all(&[b'c'; 50]).unwrap();
+        assert_eq!(std::fs::read(dir.join("miner.log.1")).unwrap(), [b'b'; 50]);
+        assert_eq!(std::fs::read(dir.join("miner.log")).unwrap(), [b'c'; 50]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_counts_existing_bytes_across_restart() {
+        let dir = std::env::temp_dir().join(format!("nexus-log-resume-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut log = SizeCappedRotatingLog::open(&dir, 64).unwrap();
+            log.write_all(&[b'x'; 60]).unwrap();
+        } // dropped: file closed, like a process restart
+
+        let mut log = SizeCappedRotatingLog::open(&dir, 64).unwrap();
+        assert_eq!(log.written, 60);
+
+        // The first post-restart write of 5 bytes must rotate immediately
+        // (60 + 5 > 64), not append past the cap.
+        log.write_all(&[b'y'; 5]).unwrap();
+        assert_eq!(std::fs::read(dir.join("miner.log.1")).unwrap(), [b'x'; 60]);
+        assert_eq!(std::fs::read(dir.join("miner.log")).unwrap(), [b'y'; 5]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
