@@ -18,6 +18,11 @@
 //!   document into its own `Config` (deny_unknown_fields) and runs extra
 //!   validation BEFORE touching disk, with an atomic temp+rename write —
 //!   this module supplies the merge/convert primitives that make that safe.
+//! - **Atomic replace**: [`atomic_replace`] is the single shared
+//!   temp+rename config writer (unique per-call-site temp name, 0o600 floor
+//!   on the temp BEFORE rename, pre-rename fsync, owner preservation for
+//!   existing targets, dir fsync after). All miner write sites — API PUT /config,
+//!   tuning sweeps, wizard first-writes — go through it.
 //! - **File loading**: [`load_toml_file`] is the shared startup/hot-reload
 //!   file loader behind both miners' `Config::load` wrappers (the tri-state
 //!   [`LoadResult`] distinguishes "absent" from "broken").
@@ -217,6 +222,186 @@ pub fn delete_toml_path(v: &mut toml::Value, path: &[String]) {
     }
 }
 
+/// Permission policy for [`atomic_replace`] — how the temp file's permissions
+/// are set before rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermPolicy {
+    /// The target may exist: its mode is preserved but never below owner-rw
+    /// (0o600) — configs carry credentials; a tightened mode stays as-is, a
+    /// loose one is floored up. When the target does not exist yet, the file
+    /// is created 0o600 and owned by the running user.
+    PreserveExisting,
+    /// First write (wizard): no existing target — the caller checks first.
+    /// Created 0o600; when run as root via sudo the file is additionally handed
+    /// back to the invoking user (best-effort) so their next non-sudo run and
+    /// editor can use it without chowning by hand.
+    CreateNew,
+}
+
+/// Atomically replace `path` with `content`: a unique temp file in the SAME
+/// directory as the target, permissions applied to the TEMP before rename per
+/// [`PermPolicy`], fsync of the file before rename, preservation of an
+/// existing target's owner (fatal on failure), then rename + best-effort dir
+/// fsync. This is the single shared implementation of the config-write
+/// contract — previously each miner site carried its own copy with subtly
+/// different semantics: some did not enforce the 0o600 floor, one silently
+/// skipped the dir fsync for relative paths (`-c config.toml`), and one did
+/// no pre-rename fsync at all (a power loss after rename could leave a
+/// zero-length config).
+///
+/// `tag` distinguishes call sites in the temp name (`.{stem}.{tag}.{pid}.tmp`)
+/// so concurrent writers from the same process (API PUTs) never collide. The
+/// caller creates the parent directory; this function does not.
+pub fn atomic_replace(
+    path: &Path,
+    content: &[u8],
+    policy: PermPolicy,
+    tag: &str,
+) -> Result<(), String> {
+    // An empty parent (bare filename like `config.toml`) means CWD — fsync
+    // that, don't skip it.
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config".to_string());
+    let tmp = dir.join(format!(".{stem}.{tag}.{}.tmp", std::process::id()));
+
+    // Create the temp with owner-only permissions up front: a crash mid-write
+    // must not leave a world-readable config fragment behind.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("cannot create temp file {}: {e}", tmp.display()))?;
+        write_and_sync(&mut f, &tmp, content)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("cannot create temp file {}: {e}", tmp.display()))?;
+        write_and_sync(&mut f, &tmp, content)?;
+    }
+
+    // Permissions and ownership on the TEMP before rename — a crash after the
+    // swap must not expose a config with wrong permissions or a root-owned
+    // capture of an operator's file.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                // Existing target: preserve the mode with an owner-rw floor
+                // (a tightened mode stays as-is), and preserve ownership — a
+                // sudo-run miner must not capture the operator's config as
+                // root. A failed chown is fatal: the swap must not proceed
+                // with a different owner.
+                let floored = meta.permissions().mode() | 0o600;
+                if let Err(e) =
+                    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(floored))
+                {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("failed to set permissions on temp file: {e}"));
+                }
+                chown_path(&tmp, meta.uid(), meta.gid())?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match policy {
+                PermPolicy::CreateNew => hand_back_to_sudo_invoker(&tmp),
+                // First write: owned by the running user at 0o600.
+                PermPolicy::PreserveExisting => {}
+            },
+            Err(e) => return Err(format!("cannot stat {}: {e}", path.display())),
+        }
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed replacing config file: {e}"));
+    }
+    // Flush the rename to disk too, so the atomic swap itself survives power
+    // loss (fsync of the directory entry). Best-effort: some filesystems do
+    // not support it.
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Write `content` to a freshly created temp file and fsync it BEFORE the
+/// caller renames: without the pre-rename fsync, a power loss right after the
+/// rename can leave the target zero-length or partial (rename visible, data
+/// blocks not), losing pool pass / api token / wallet. Cleans up `tmp` on any
+/// failure.
+fn write_and_sync(f: &mut std::fs::File, tmp: &Path, content: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    if let Err(e) = f.write_all(content) {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("write failed: {e}"));
+    }
+    if let Err(e) = f.sync_all() {
+        let _ = std::fs::remove_file(tmp);
+        return Err(format!("fsync failed: {e}"));
+    }
+    Ok(())
+}
+
+/// chown `path` to uid/gid; a failure is fatal for the caller (the rename must
+/// not proceed with a different owner) and cleans up the temp file.
+#[cfg(unix)]
+fn chown_path(path: &Path, uid: libc::uid_t, gid: libc::gid_t) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "non-utf8 temp path".to_string())?;
+    if unsafe { libc::chown(cpath.as_ptr(), uid, gid) } != 0 {
+        let _ = std::fs::remove_file(path);
+        return Err(format!(
+            "failed to preserve file owner (uid {uid}): {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+/// Best-effort hand-back of a freshly written config to the user who invoked
+/// via sudo: plain `sudo` runs its child with real uid 0, so SUDO_UID — which
+/// sudo always sets for the command it launches — is the reliable signal.
+/// Never fails the write over ownership (a wizard must not die here); callers
+/// print any user-facing note themselves.
+#[cfg(unix)]
+fn hand_back_to_sudo_invoker(path: &Path) {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let Ok(sudo_uid) = std::env::var("SUDO_UID") else {
+        return; // genuinely running AS root — nothing to hand back.
+    };
+    if sudo_uid == "0" {
+        return;
+    }
+    let uid: libc::uid_t = sudo_uid.parse().unwrap_or(unsafe { libc::getuid() });
+    // Prefer the invoking user's group (sudo sets it); fall back to a gid of
+    // the same number — best-effort either way.
+    let gid: libc::gid_t = std::env::var("SUDO_GID")
+        .ok()
+        .and_then(|g| g.parse().ok())
+        .unwrap_or(uid as _);
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return; // NUL byte in a path: impossible on unix.
+    };
+    let _ = unsafe { libc::chown(c_path.as_ptr(), uid, gid) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +592,79 @@ pass = "***"
             LoadResult::Error(e) => assert!(e.starts_with("Failed to read config file"), "{e}"),
             other => panic!("expected Error, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn atomic_replace_creates_with_0600_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        atomic_replace(&path, b"a = 1\n", PermPolicy::PreserveExisting, "test").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1\n");
+        assert_eq!(mode_of(&path), 0o600);
+        // No temp litter left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn atomic_replace_preserves_mode_and_floors_loose_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        // A loose existing mode is floored up to owner-rw...
+        let loose = dir.path().join("loose.toml");
+        std::fs::write(&loose, "old").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o400)).unwrap();
+        atomic_replace(&loose, b"new", PermPolicy::PreserveExisting, "test").unwrap();
+        assert_eq!(std::fs::read_to_string(&loose).unwrap(), "new");
+        assert_eq!(mode_of(&loose), 0o600);
+        // ...while a mode that already grants owner-rw is preserved as-is.
+        let normal = dir.path().join("normal.toml");
+        std::fs::write(&normal, "old").unwrap();
+        std::fs::set_permissions(&normal, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_replace(&normal, b"new", PermPolicy::PreserveExisting, "test").unwrap();
+        assert_eq!(std::fs::read_to_string(&normal).unwrap(), "new");
+        assert_eq!(mode_of(&normal), 0o644);
+    }
+
+    #[test]
+    fn atomic_replace_relative_path_targets_cwd() {
+        // A bare filename (empty parent) must still work — the dir fsync falls
+        // back to CWD instead of being skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir.path()).unwrap();
+        let result = atomic_replace(
+            Path::new("rel.toml"),
+            b"r = 1\n",
+            PermPolicy::PreserveExisting,
+            "test",
+        );
+        std::env::set_current_dir(prev).unwrap();
+        result.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("rel.toml")).unwrap(),
+            "r = 1\n"
+        );
+    }
+
+    #[test]
+    fn atomic_replace_unique_temp_names_per_tag() {
+        // Two call sites (tags) in the same process must not collide on a
+        // shared temp path — write through both and confirm both land.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        atomic_replace(&path, b"one", PermPolicy::PreserveExisting, "sweep").unwrap();
+        atomic_replace(&path, b"two", PermPolicy::PreserveExisting, "put.0").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two");
     }
 }

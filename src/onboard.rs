@@ -300,15 +300,15 @@ pub fn confirm_with(reader: &mut dyn BufRead, prompt: &str, default: bool) -> bo
     }
 }
 
-/// Write config content atomically (temp file + rename in the same directory,
-/// same durability rule as the API's PUT /config path). Refuses to overwrite
-/// an existing file — the caller must check-and-confirm first; this is the
-/// last-resort guard so a wizard can never clobber a live config. When run
-/// via sudo, the written file is chowned back to the invoking user — detected
-/// through SUDO_UID, because plain `sudo` runs its child with real uid 0 and
-/// getuid() cannot identify the invoker. A root-owned 600 config would be
-/// unreadable on their next non-sudo run and uneditable in their editor,
-/// while root can still read it either way.
+/// Write config content atomically (temp file + rename in the same directory)
+/// via the shared [`crate::config_util::atomic_replace`] writer — 0o600 temp,
+/// pre-rename fsync, and a best-effort hand-back to the invoking user when run
+/// as root via sudo. Refuses to overwrite an existing file — the caller must
+/// check-and-confirm first; this is the last-resort guard so a wizard can
+/// never clobber a live config. When run via sudo, the written file is chowned
+/// back to the invoking user (inside the shared writer) and a note is printed:
+/// a root-owned 600 config would be unreadable on their next non-sudo run and
+/// uneditable in their editor, while root can still read it either way.
 pub fn write_config_atomic(path: &Path, content: &str) -> Result<(), String> {
     if path.exists() {
         return Err(format!(
@@ -321,74 +321,28 @@ pub fn write_config_atomic(path: &Path, content: &str) -> Result<(), String> {
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!(
-        ".{}.wizard-tmp",
-        path.file_name()
-            .map(|f| f.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "config".to_string())
-    ));
-    std::fs::write(&tmp, content).map_err(|e| format!("write failed: {e}"))?;
-    std::fs::rename(&tmp, path)
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("rename failed: {e}")
-        })
-        .map(|_| {
-            // Best-effort chmod 600: a wizard-written config holds a wallet
-            // address and possibly pool credentials.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-                // Running as root? Figure out who invoked us and hand the file
-                // back: via sudo, chown to the invoking user so their next
-                // non-sudo run (and editor) can use it; from a genuine root
-                // shell there is no one to hand it back to — say so. Best-
-                // effort either way: never fail the wizard over ownership.
-                if unsafe { libc::geteuid() } == 0 {
-                    // Plain `sudo` does not preserve the invoking uid in
-                    // getuid() (the child runs with real uid 0 on most
-                    // systems), so SUDO_UID — which sudo always sets for the
-                    // command it launches — is the reliable signal.
-                    match std::env::var("SUDO_UID") {
-                        Ok(sudo_uid) if sudo_uid != "0" => {
-                            let uid: libc::uid_t =
-                                sudo_uid.parse().unwrap_or(unsafe { libc::getuid() });
-                            // Prefer the invoking user's group (sudo sets it);
-                            // fall back to the file's current group.
-                            let gid: libc::gid_t = std::env::var("SUDO_GID")
-                                .ok()
-                                .and_then(|g| g.parse().ok())
-                                .unwrap_or_else(|| {
-                                    std::fs::metadata(path).map(|m| m.gid()).unwrap_or(uid as _)
-                                });
-                            use std::os::unix::ffi::OsStrExt;
-                            let c_path = match std::ffi::CString::new(path.as_os_str().as_bytes()) {
-                                Ok(c) => c,
-                                Err(_) => return, // NUL byte in a path: impossible on unix
-                            };
-                            match unsafe { libc::chown(c_path.as_ptr(), uid, gid) } {
-                                0 => println!(
-                                    "\nNote: you ran this as root — {} is owned by your user account so it can be edited without sudo.",
-                                    path.display()
-                                ),
-                                _ => eprintln!(
-                                    "\nWarning: running as root but could not hand {} back to uid {uid}: {}",
-                                    path.display(),
-                                    std::io::Error::last_os_error()
-                                ),
-                            }
-                        }
-                        // No SUDO_UID (or invoking user was root): genuinely
-                        // running AS root — nothing to hand back.
-                        _ => println!(
-                            "\nNote: you are running as root — {} will be owned by root.",
-                            path.display()
-                        ),
-                    }
-                }
-            }
-        })
+    crate::config_util::atomic_replace(
+        path,
+        content.as_bytes(),
+        crate::config_util::PermPolicy::CreateNew,
+        "wizard",
+    )?;
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        match std::env::var("SUDO_UID") {
+            Ok(sudo_uid) if sudo_uid != "0" => println!(
+                "\nNote: you ran this as root — {} is owned by your user account so it can be edited without sudo.",
+                path.display()
+            ),
+            // No SUDO_UID (or invoking user was root): genuinely running AS
+            // root — nothing to hand back.
+            _ => println!(
+                "\nNote: you are running as root — {} will be owned by root.",
+                path.display()
+            ),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -471,11 +425,11 @@ mod tests {
             let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        // No temp litter left behind.
+        // No temp litter left behind (shared writer names temps .{stem}.{tag}.{pid}.tmp).
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("wizard-tmp"))
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
     }
