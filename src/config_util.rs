@@ -285,6 +285,10 @@ pub fn atomic_replace(
     }
     #[cfg(not(unix))]
     {
+        // Windows has no mode bits or owner semantics to enforce here; the
+        // policy only drives unix chmod/chown behaviour, so consume it to keep
+        // the signature uniform across platforms without a dead-param warning.
+        let _ = policy;
         let mut f = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -606,17 +610,19 @@ pass = "***"
         let path = dir.path().join("config.toml");
         atomic_replace(&path, b"a = 1\n", PermPolicy::PreserveExisting, "test").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 1\n");
-        assert_eq!(mode_of(&path), 0o600);
-        // No temp litter left behind.
+        // No temp litter left behind (checked on every platform).
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftovers.is_empty());
+        #[cfg(unix)]
+        assert_eq!(mode_of(&path), 0o600);
     }
 
     #[test]
+    #[cfg(unix)] // PermissionsExt::from_mode — no mode bits on Windows.
     fn atomic_replace_preserves_mode_and_floors_loose_modes() {
         let dir = tempfile::tempdir().unwrap();
         // A loose existing mode is floored up to owner-rw...
