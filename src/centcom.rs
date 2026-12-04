@@ -248,8 +248,13 @@ pub struct Heartbeat {
     pub version: String,
     /// Seconds since the miner started.
     pub uptime_secs: u64,
-    /// Aggregate hashrate in `rate_unit`.
-    pub hashrate: f64,
+    /// Aggregate hashrate in `rate_unit`. `None` while the miner's rate
+    /// window is still warming up (no honest number exists yet) — omitted
+    /// from the wire body rather than reported as a misleading 0.0, per the
+    /// fleet's honest-null convention. Older dashboards that require the
+    /// field should treat its absence as "unknown".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hashrate: Option<f64>,
     /// Unit label ("graphs/s", "H/s", ...).
     #[serde(default)]
     pub rate_unit: String,
@@ -561,7 +566,7 @@ mod tests {
         c.post_heartbeat(&Heartbeat {
             version: "0.3".into(),
             uptime_secs: 60,
-            hashrate: 4.2,
+            hashrate: Some(4.2),
             rate_unit: "graphs/s".into(),
             active_endpoint: Some("proxy http://127.0.0.1:18086".into()),
             devices: vec![DeviceStat {
