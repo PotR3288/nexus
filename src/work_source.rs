@@ -46,7 +46,7 @@ use log::{info, warn};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where mining work comes from — the union of both miners' vocabularies.
 ///
@@ -176,8 +176,10 @@ pub const REJECT_COOLDOWN: Duration = Duration::from_secs(300);
 struct Candidate {
     /// Consecutive work failures (reset on success).
     consecutive_fails: u32,
-    /// Unix millis when the failed entry may be probed again (0 = healthy).
-    retry_at_ms: AtomicU64,
+    /// Monotonic deadline at which the failed entry may be probed again
+    /// (`None` = healthy). `Instant`, not wall-clock millis — an NTP step or
+    /// VM suspend/resume must never stretch or shrink a cooldown (I3).
+    retry_after: Option<Instant>,
     /// This entry has actually served work at least once since it entered the
     /// chain (a work fetch or stratum login on it succeeded). Drives the
     /// revert rule: a failure on an UNverified entry reverts to the previously
@@ -266,7 +268,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
             .iter()
             .map(|_| Candidate {
                 consecutive_fails: 0,
-                retry_at_ms: AtomicU64::new(0),
+                retry_after: None,
                 was_verified: false,
                 reverted: false,
                 consecutive_rejects: 0,
@@ -335,7 +337,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
             .iter()
             .map(|p| Candidate {
                 consecutive_fails: 0,
-                retry_at_ms: AtomicU64::new(0),
+                retry_after: None,
                 was_verified: prev_verified.contains(p.url()),
                 reverted: false,
                 // A reloaded chain gets a fresh rejection streak — the source
@@ -408,7 +410,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
             // recovery (the counter reset below keeps this from repeating).
             let candidates = self.candidates.lock().unwrap();
             if let Some(c) = candidates.get(index) {
-                if c.consecutive_fails > 0 || c.retry_at_ms.load(Ordering::Relaxed) != 0 {
+                if c.consecutive_fails > 0 || c.retry_after.is_some() {
                     info!("Pool {} is healthy again", p.url());
                 }
             }
@@ -438,7 +440,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         let mut candidates = self.candidates.lock().unwrap();
         if let Some(c) = candidates.get_mut(index) {
             c.consecutive_fails = 0;
-            c.retry_at_ms.store(0, Ordering::Relaxed);
+            c.retry_after = None;
             c.was_verified = true;
             c.reverted = false;
         }
@@ -459,10 +461,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         // extended cooldown: see REVERT_COOLDOWN doc — prevents ping-pong
         {
             let mut candidates = self.candidates.lock().unwrap();
-            candidates[index].retry_at_ms.store(
-                Self::now_ms() + REVERT_COOLDOWN.as_millis() as u64,
-                Ordering::Relaxed,
-            );
+            candidates[index].retry_after = Some(Instant::now() + REVERT_COOLDOWN);
             // Remember this entry was reverted from — selection must
             // not hand it back even after the cooldown expires (that
             // would ping-pong dead→revert→dead every cooldown). A
@@ -611,10 +610,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
             &self.connected_urls,
         );
         // extended cooldown: see REJECT_COOLDOWN doc — prevents ping-pong
-        candidates[index].retry_at_ms.store(
-            Self::now_ms() + REJECT_COOLDOWN.as_millis() as u64,
-            Ordering::Relaxed,
-        );
+        candidates[index].retry_after = Some(Instant::now() + REJECT_COOLDOWN);
         next
     }
 
@@ -651,10 +647,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
     ) -> Option<usize> {
         let pool_count = pools.len();
         let failed_url = pools[index].url().to_string();
-        candidates[index].retry_at_ms.store(
-            Self::now_ms() + RETRY_AFTER.as_millis() as u64,
-            Ordering::Relaxed,
-        );
+        candidates[index].retry_after = Some(Instant::now() + RETRY_AFTER);
         candidates[index].consecutive_fails = 0;
         // NOTE: `consecutive_rejects` is deliberately NOT reset here — see
         // the `consecutive_rejects` field doc (extended cooldown: see
@@ -672,7 +665,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
             if !pools[next].enabled() {
                 continue;
             }
-            if candidates[next].retry_at_ms.load(Ordering::Relaxed) <= Self::now_ms() {
+            if !Self::on_cooldown(&candidates[next], Instant::now()) {
                 failovers.fetch_add(1, Ordering::Relaxed);
                 info!(
                     "Failing over to pool {} ({} — priority {})",
@@ -715,11 +708,10 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         {
             let requalified = {
                 let mut candidates = self.candidates.lock().unwrap();
-                let now = Self::now_ms();
+                let now = Instant::now();
                 let mut out = Vec::new();
                 for (i, c) in candidates.iter_mut().enumerate() {
-                    let until = c.retry_at_ms.load(Ordering::Relaxed);
-                    if c.reverted && until != 0 && until <= now {
+                    if c.reverted && c.retry_after.is_some() && !Self::on_cooldown(c, now) {
                         c.reverted = false;
                         out.push(i);
                     }
@@ -750,7 +742,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
     /// by [`select`](Self::select) and the display-truthfulness check in
     /// [`report_success`](Self::report_success).
     fn select_locked(pools: &[E], candidates: &[Candidate], active: usize) -> Option<Selection<E>> {
-        let now = Self::now_ms();
+        let now = Instant::now();
 
         // Prefer the highest-priority healthy enabled candidate. An entry that
         // was REVERTED from (it never worked while a verified one did) is
@@ -763,7 +755,7 @@ impl<E: WorkSourceEntry> PoolManager<E> {
             if !p.enabled() {
                 continue;
             }
-            if candidates[i].retry_at_ms.load(Ordering::Relaxed) > now {
+            if Self::on_cooldown(&candidates[i], now) {
                 continue; // on cooldown
             }
             if candidates[i].reverted {
@@ -943,11 +935,9 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         pools.iter().position(|p| p.enabled())
     }
 
-    fn now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
+    /// True while `c` is inside its failover/ban/revert cooldown.
+    fn on_cooldown(c: &Candidate, now: Instant) -> bool {
+        c.retry_after.is_some_and(|t| t > now)
     }
 }
 
@@ -1150,11 +1140,8 @@ mod tests {
 
         // Simulate the node's cooldown expiring — selection returns to it.
         {
-            let candidates = manager.candidates.lock().unwrap();
-            candidates[0].retry_at_ms.store(
-                PoolManager::<TestEntry>::now_ms().saturating_sub(1000),
-                Ordering::Relaxed,
-            );
+            let mut candidates = manager.candidates.lock().unwrap();
+            candidates[0].retry_after = Some(Instant::now() - Duration::from_millis(1000));
         }
         assert_eq!(manager.select().unwrap().index, 0); // back to the node
 
@@ -1256,11 +1243,9 @@ mod tests {
         // window — selection keeps landing on the working fallback.
         {
             let candidates = manager.candidates.lock().unwrap();
-            let until = candidates[0].retry_at_ms.load(Ordering::Relaxed);
+            let until = candidates[0].retry_after.expect("revert sets a cooldown");
             assert!(
-                until
-                    >= PoolManager::<TestEntry>::now_ms() + REVERT_COOLDOWN.as_millis() as u64
-                        - 1000,
+                until.duration_since(Instant::now()) >= REVERT_COOLDOWN - Duration::from_secs(1),
                 "revert cooldown must be at least REVERT_COOLDOWN long"
             );
         }
@@ -1297,10 +1282,8 @@ mod tests {
 
         // Simulate REVERT_COOLDOWN elapsing.
         {
-            let candidates = manager.candidates.lock().unwrap();
-            candidates[0]
-                .retry_at_ms
-                .store(PoolManager::<TestEntry>::now_ms() - 1, Ordering::Relaxed);
+            let mut candidates = manager.candidates.lock().unwrap();
+            candidates[0].retry_after = Some(Instant::now());
         }
         // select() re-qualifies the expired entry — the preferred entry is
         // probed again even though b is still working.
@@ -1314,10 +1297,8 @@ mod tests {
         // Now it recovers: after the next cooldown expiry, select() picks it
         // and a success clears the reverted state permanently.
         {
-            let candidates = manager.candidates.lock().unwrap();
-            candidates[0]
-                .retry_at_ms
-                .store(PoolManager::<TestEntry>::now_ms() - 1, Ordering::Relaxed);
+            let mut candidates = manager.candidates.lock().unwrap();
+            candidates[0].retry_after = Some(Instant::now());
         }
         assert_eq!(manager.select().unwrap().index, 0);
         manager.report_success(0);
@@ -1575,11 +1556,9 @@ mod tests {
         // selection keeps landing on the working fallback.
         {
             let candidates = manager.candidates.lock().unwrap();
-            let until = candidates[0].retry_at_ms.load(Ordering::Relaxed);
+            let until = candidates[0].retry_after.expect("ban sets a cooldown");
             assert!(
-                until
-                    >= PoolManager::<TestEntry>::now_ms() + REJECT_COOLDOWN.as_millis() as u64
-                        - 1000,
+                until.duration_since(Instant::now()) >= REJECT_COOLDOWN - Duration::from_secs(1),
                 "rejection ban must use at least REJECT_COOLDOWN"
             );
         }
@@ -1589,11 +1568,8 @@ mod tests {
         // selection probes a again, ONE rejected submission re-bans it at
         // once (one lost share) instead of burning another full threshold.
         {
-            let candidates = manager.candidates.lock().unwrap();
-            candidates[0].retry_at_ms.store(
-                PoolManager::<TestEntry>::now_ms().saturating_sub(1000),
-                Ordering::Relaxed,
-            );
+            let mut candidates = manager.candidates.lock().unwrap();
+            candidates[0].retry_after = Some(Instant::now() - Duration::from_millis(1000));
         }
         assert_eq!(manager.select().unwrap().index, 0); // probe: a is selected again
         assert_eq!(manager.report_share_rejection(0), Some(1)); // one strike → re-ban
@@ -1625,11 +1601,8 @@ mod tests {
         // The validator recovers: one accepted share clears the ban.
         manager.clear_share_rejections(0);
         {
-            let candidates = manager.candidates.lock().unwrap();
-            candidates[0].retry_at_ms.store(
-                PoolManager::<TestEntry>::now_ms().saturating_sub(1000),
-                Ordering::Relaxed,
-            );
+            let mut candidates = manager.candidates.lock().unwrap();
+            candidates[0].retry_after = Some(Instant::now() - Duration::from_millis(1000));
         }
         // Selection returns to the primary — and a fresh streak means it
         // takes another full REJECT_THRESHOLD of rejections to ban it again.
@@ -1653,11 +1626,8 @@ mod tests {
         assert_eq!(manager.select().unwrap().index, 1);
         // a is on cooldown (RETRY_AFTER); a success on it clears that.
         {
-            let candidates = manager.candidates.lock().unwrap();
-            candidates[0].retry_at_ms.store(
-                PoolManager::<TestEntry>::now_ms().saturating_sub(1000),
-                Ordering::Relaxed,
-            );
+            let mut candidates = manager.candidates.lock().unwrap();
+            candidates[0].retry_after = Some(Instant::now() - Duration::from_millis(1000));
         }
         assert_eq!(manager.select().unwrap().index, 0);
         manager.report_success(0);
