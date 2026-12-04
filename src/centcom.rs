@@ -491,8 +491,43 @@ fn response_body(resp: ureq::Response) -> String {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
+
+    /// Read one full HTTP request off `s`: headers through the blank line,
+    /// then `Content-Length` body bytes. Returns None on a closed/empty peer.
+    fn read_full_request(s: &mut TcpStream) -> Option<String> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]);
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        l.trim()
+                            .to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                let total = pos + 4 + content_len;
+                if buf.len() >= total {
+                    return Some(String::from_utf8_lossy(&buf).into_owned());
+                }
+            }
+            let n = s.read(&mut chunk).ok()?;
+            if n == 0 {
+                // Peer closed; serve what we have (GETs carry no body).
+                return if buf.is_empty() {
+                    None
+                } else {
+                    Some(String::from_utf8_lossy(&buf).into_owned())
+                };
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    }
 
     /// Minimal single-purpose mock of the CentCom miner API: answers
     /// GET /v1/miners/{id} with a canned config doc and records POST bodies.
@@ -507,12 +542,16 @@ mod tests {
                     Ok(s) => s,
                     Err(_) => continue,
                 };
-                let mut buf = [0u8; 4096];
-                let n = match s.read(&mut buf) {
-                    Ok(n) if n > 0 => n,
-                    _ => continue,
+                // Read the ENTIRE request (headers + Content-Length body)
+                // before answering. A single read() can return while ureq is
+                // still pushing the POST body in a later TCP segment; replying
+                // and closing then kills the still-arriving bytes with an RST
+                // on Windows (os error 10054) but passes on Linux — a
+                // platform-dependent false failure.
+                let req = match read_full_request(&mut s) {
+                    Some(r) => r,
+                    None => continue,
                 };
-                let req = String::from_utf8_lossy(&buf[..n]);
                 let line = req.lines().next().unwrap_or("");
                 let mut body_start = 0;
                 if let Some(pos) = req.find("\r\n\r\n") {
