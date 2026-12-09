@@ -16,7 +16,6 @@
 //! never install a subscriber, only expose these entry points for apps to
 //! call once from main.
 
-use log::info;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -160,7 +159,9 @@ pub fn init_file_only(
     // observable in both the log and the console (after init, so info! lands).
     #[cfg(unix)]
     if crate::config_util::sudo_invoker().is_some() {
-        info!(
+        // Full path (no `use log::info`): the import would be unused on
+        // Windows and fail `-D warnings` there.
+        log::info!(
             "running via sudo — logs/ and miner.log are owned by the invoking user so they stay usable without root"
         );
         stderr_colored(

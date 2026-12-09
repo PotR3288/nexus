@@ -10,12 +10,7 @@ license = "BSD-3-Clause"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
-libc = "0.2"
 arc-swap = "1"
-
-# HTTP client/server support for the API server skeleton.
-# tiny_http version pinned to match both miners (0.12).
-tiny_http = "0.12"
 
 # CentCom miner-side client (centcom.rs): plain-HTTP only —
 # default features off so no TLS stack is pulled into consumers that never
@@ -35,6 +30,13 @@ tracing-appender = "0.2"
 # sync-only consumers (xtminer) see no tokio in their dep graph. Enabled
 # explicitly by async consumers (edgecase).
 tokio = { version = "1", features = ["rt", "macros", "time", "net", "io-util", "sync"], optional = true }
+
+# Unix-only: chown/geteuid for the sudo log-ownership hand-back (config_util,
+# logging, onboard). Target-gated so the Windows leg sees no unused-dep warning.
+# NOTE: target-specific tables must come AFTER [dependencies] — anything below
+# a table header belongs to that table, not the previous one.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [features]
 tokio = ["dep:tokio"]
