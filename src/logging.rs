@@ -16,6 +16,7 @@
 //! never install a subscriber, only expose these entry points for apps to
 //! call once from main.
 
+use log::info;
 use std::fs::{File, OpenOptions};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -50,12 +51,24 @@ pub struct SizeCappedRotatingLog {
     written: u64,
 }
 
+/// Open the active log file for append, handing it back to the invoking user
+/// when running as root via sudo — a root-owned log would lock the operator
+/// out of their own logs on the next non-sudo run (append needs write
+/// permission), and every rotation re-creates the file, so this runs on each
+/// open, not just at startup.
+fn open_log_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    crate::config_util::hand_back_to_sudo_invoker(path);
+    Ok(file)
+}
+
 impl SizeCappedRotatingLog {
     /// Open (or create) `dir/miner.log`, continuing the existing byte count
     /// so a restart does not immediately re-trigger a rotation.
     pub fn open(dir: &Path, cap: u64) -> io::Result<Self> {
         let path = dir.join("miner.log");
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = open_log_file(&path)?;
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -76,11 +89,7 @@ impl SizeCappedRotatingLog {
         if std::fs::rename(&current, &backup).is_err() {
             let _ = std::fs::remove_file(&current);
         }
-        self.file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&current)
-            .ok();
+        self.file = open_log_file(&current).ok();
         self.written = 0;
     }
 }
@@ -124,6 +133,10 @@ pub fn init_file_only(
 ) -> reload::Handle<EnvFilter, tracing_subscriber::Registry> {
     let log_dir = miner_log_dir();
     std::fs::create_dir_all(&log_dir).ok();
+    // A sudo-run miner would otherwise leave logs/ root-owned, locking the
+    // operator out of managing files inside it — hand the directory back too.
+    #[cfg(unix)]
+    crate::config_util::hand_back_to_sudo_invoker(&log_dir);
     let file_appender = SizeCappedRotatingLog::open(&log_dir, LOG_ROTATE_BYTES)
         .expect("opening logs/miner.log must succeed once the directory exists");
     let (file_writer, _file_guard): (_, WorkerGuard) =
@@ -142,6 +155,19 @@ pub fn init_file_only(
                 .with_writer(file_writer),
         )
         .init();
+
+    // A sudo-run miner hands its logs back to the invoking user — make that
+    // observable in both the log and the console (after init, so info! lands).
+    #[cfg(unix)]
+    if crate::config_util::sudo_invoker().is_some() {
+        info!(
+            "running via sudo — logs/ and miner.log are owned by the invoking user so they stay usable without root"
+        );
+        stderr_colored(
+            "Note: running via sudo — logs/miner.log stays owned by your user account, not root.",
+            "2",
+        );
+    }
 
     filter_handle
 }
@@ -292,5 +318,39 @@ mod rotate_tests {
         assert_eq!(std::fs::read(dir.join("miner.log")).unwrap(), [b'y'; 5]);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(all(unix, test))]
+mod sudo_ownership_tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    /// Only meaningful when running as root via sudo (SUDO_UID set, non-zero);
+    /// skipped everywhere else so CI and ordinary `cargo test` runs are no-ops.
+    #[test]
+    fn sudo_run_hands_logs_back_to_invoker() {
+        let Some((uid, gid)) = crate::config_util::sudo_invoker() else {
+            eprintln!("skipping: not running as root via sudo");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("nexus-log-sudo-{}-{uid}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Startup open: the active file must belong to the invoking user.
+        let mut log = SizeCappedRotatingLog::open(&dir, 64).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("miner.log")).unwrap().uid(), uid);
+        assert_eq!(std::fs::metadata(dir.join("miner.log")).unwrap().gid(), gid);
+
+        // Force a rotation: the re-created active file AND the backup must be
+        // handed back too, or each 100 MiB boundary silently re-roots them.
+        log.write_all(&[b'a'; 100]).unwrap();
+        assert_eq!(std::fs::metadata(dir.join("miner.log")).unwrap().uid(), uid);
+        assert_eq!(
+            std::fs::metadata(dir.join("miner.log.1")).unwrap().uid(),
+            uid
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
