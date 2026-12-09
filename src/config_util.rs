@@ -376,21 +376,23 @@ fn chown_path(path: &Path, uid: libc::uid_t, gid: libc::gid_t) -> Result<(), Str
     Ok(())
 }
 
-/// Best-effort hand-back of a freshly written config to the user who invoked
-/// via sudo: plain `sudo` runs its child with real uid 0, so SUDO_UID — which
-/// sudo always sets for the command it launches — is the reliable signal.
-/// Never fails the write over ownership (a wizard must not die here); callers
-/// print any user-facing note themselves.
+/// The uid/gid of the user who invoked `sudo`, when this process is running
+/// as root via sudo — None for non-root runs and for a genuinely-root shell.
+/// Plain `sudo` runs its child with real uid 0, so SUDO_UID — which sudo
+/// always sets for the command it launches — is the reliable signal (an
+/// euid-vs-uid comparison never fires). A genuinely-root shell has no
+/// SUDO_UID; invoking root via sudo yields "0" — both mean nothing to hand
+/// back.
 #[cfg(unix)]
-fn hand_back_to_sudo_invoker(path: &Path) {
+pub(crate) fn sudo_invoker() -> Option<(libc::uid_t, libc::gid_t)> {
     if unsafe { libc::geteuid() } != 0 {
-        return;
+        return None;
     }
     let Ok(sudo_uid) = std::env::var("SUDO_UID") else {
-        return; // genuinely running AS root — nothing to hand back.
+        return None; // genuinely running AS root — nothing to hand back.
     };
     if sudo_uid == "0" {
-        return;
+        return None;
     }
     let uid: libc::uid_t = sudo_uid.parse().unwrap_or(unsafe { libc::getuid() });
     // Prefer the invoking user's group (sudo sets it); fall back to a gid of
@@ -399,6 +401,17 @@ fn hand_back_to_sudo_invoker(path: &Path) {
         .ok()
         .and_then(|g| g.parse().ok())
         .unwrap_or(uid as _);
+    Some((uid, gid))
+}
+
+/// Best-effort hand-back of a freshly written file to the user who invoked
+/// via sudo. Never fails over ownership (a wizard or log writer must not die
+/// here); callers print any user-facing note themselves.
+#[cfg(unix)]
+pub(crate) fn hand_back_to_sudo_invoker(path: &Path) {
+    let Some((uid, gid)) = sudo_invoker() else {
+        return;
+    };
     use std::os::unix::ffi::OsStrExt;
     let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return; // NUL byte in a path: impossible on unix.
