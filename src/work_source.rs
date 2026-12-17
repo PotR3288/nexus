@@ -173,6 +173,7 @@ fn identity_url(identity: &str) -> &str {
 pub const REJECT_COOLDOWN: Duration = Duration::from_secs(300);
 
 /// One candidate entry and its runtime state (indexed by config order).
+#[derive(Clone)]
 struct Candidate {
     /// Consecutive work failures (reset on success).
     consecutive_fails: u32,
@@ -206,6 +207,20 @@ struct Candidate {
     /// (the source's validator demonstrably works again) — though the cooldown
     /// on a banned entry still runs its full course before it is probed.
     consecutive_rejects: u32,
+}
+
+impl Candidate {
+    /// Fresh runtime state for an entry that is new to the chain (or whose
+    /// reload key changed): no strikes, no cooldown, unverified.
+    fn fresh() -> Self {
+        Self {
+            consecutive_fails: 0,
+            retry_after: None,
+            was_verified: false,
+            reverted: false,
+            consecutive_rejects: 0,
+        }
+    }
 }
 
 /// Shared work-source-selection state. One instance per miner; safe to share
@@ -263,17 +278,9 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         Self::from_pools(pools)
     }
 
+
     fn from_pools(pools: Vec<E>) -> Self {
-        let candidates = pools
-            .iter()
-            .map(|_| Candidate {
-                consecutive_fails: 0,
-                retry_after: None,
-                was_verified: false,
-                reverted: false,
-                consecutive_rejects: 0,
-            })
-            .collect();
+        let candidates = pools.iter().map(|_| Candidate::fresh()).collect();
         Self {
             pools: Mutex::new(pools),
             candidates: Mutex::new(candidates),
@@ -283,66 +290,52 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         }
     }
 
-    /// Replace the entry list (config hot-reload). Cooldown/failure state is
-    /// reset — a changed chain gets fresh strikes, and selection re-derives
-    /// to the highest-priority enabled entry on the next fetch. This is what
-    /// makes list edits (add/remove/enable/disable/reorder/url/wallet) live:
-    /// no restart required. Verified history ("ever served work") IS carried
+    /// Replace the entry list (config hot-reload). Per-entry state is carried
     /// over by [`WorkSourceEntry::reload_key`] for entries that survive the
-    /// reload — it is what lets [`report_failure`](Self::report_failure)
-    /// revert to a known-good entry when a newly promoted primary cannot be
-    /// reached (the live-pool-switch case).
-    ///
-    /// The active pointer moves to the new primary so display surfaces point
-    /// at the entry the drivers will try NEXT — but `connected_urls` is
-    /// pruned to URLs still present in the chain, and a reloaded chain whose
-    /// URLs are not currently serving still shows "none" in
-    /// [`active_pool`](Self::active_pool) until a fetch/login on it succeeds.
-    /// If that entry turns out to be unreachable while a previously working
-    /// one (same URL) is still enabled, [`report_failure`](Self::report_failure)
-    /// reverts selection to the working one at once instead of burning
-    /// strikes against the dead entry. The previous active index is returned
-    /// so callers can log what they are falling back to.
+    /// reload UNCHANGED — cooldowns, rejection streaks, verified history and
+    /// reverted status all persist: an unrelated sibling edit must not clear a
+    /// pool's strikes or lift its reject ban (the documented 60 s retry / 5 min
+    /// bans protect a flaky-pool fleet). An entry whose reload key CHANGED
+    /// (url/source/wallet/worker edits) gets fresh state — the edited
+    /// credentials are unproven and the source may have fixed its validator in
+    /// the meantime. The `enabled` flag is EXCLUDED from the comparison:
+    /// toggling an entry off and back on is standby surgery, not a credential
+    /// change — a re-enabled entry keeps its state. This is what makes list
+    /// edits (add/remove/enable/disable/reorder/url/wallet) live with no
+    /// restart required; selection re-derives to the highest-priority enabled
+    /// entry on the next fetch, and carried verified history is what lets
+    /// [`report_failure`](Self::report_failure) revert to a known-good entry
+    /// when a newly promoted primary cannot be reached (the live-pool-switch
+    /// case).
     pub fn replace(&self, pools: Vec<E>) -> Option<usize> {
         let prev_active = self.active_index();
-        // Cooldown/failure state is reset — a changed chain gets fresh strikes
-        // and no stale cooldowns. But verified history ("ever served work") IS
-        // carried over by reload key for entries that survive the reload
-        // unchanged: it is what the revert rule needs to keep preferring a
-        // known-good entry over an unproven new primary after a live config
-        // switch, and forgetting it would let a dead new primary displace the
-        // working one. An entry whose login fields (wallet, worker, password)
-        // were edited does NOT carry its verified status — the edited
-        // credentials are unproven and must re-earn their spot. The `enabled`
-        // flag is EXCLUDED from this comparison: toggling an entry off and
-        // back on is standby surgery, not a credential change — a re-enabled
-        // entry keeps its verified history. `reverted` resets — selection
-        // eligibility re-derives from what actually answers.
-        let prev_verified: HashSet<String> = {
+        // Unchanged entries (same reload key) carry their FULL state across
+        // the reload — cooldowns, rejection streaks, verified history and
+        // reverted status. An unrelated sibling edit must not clear a pool's
+        // strikes or lift its reject ban: resetting them on any list change
+        // would let a known-broken validator be re-probed immediately, quietly
+        // undoing the documented 60 s retry / 5 min bans that protect a
+        // flaky-pool fleet. Edited/added entries get fresh state — the edited
+        // credentials are unproven and the source may have fixed its validator
+        // in the meantime. Duplicate reload keys resolve to the first match,
+        // same as before this change.
+        let prev_state: Vec<(String, Candidate)> = {
             let old_pools = self.pools.lock().unwrap();
             let candidates = self.candidates.lock().unwrap();
-            pools
+            old_pools
                 .iter()
-                .filter(|p| {
-                    old_pools
-                        .iter()
-                        .position(|q| q.reload_key() == p.reload_key())
-                        .map(|i| candidates[i].was_verified)
-                        .unwrap_or(false)
-                })
-                .map(|p| p.url().to_string())
+                .zip(candidates.iter())
+                .map(|(p, c)| (p.reload_key(), c.clone()))
                 .collect()
         };
-        let candidates = pools
+        let candidates: Vec<Candidate> = pools
             .iter()
-            .map(|p| Candidate {
-                consecutive_fails: 0,
-                retry_after: None,
-                was_verified: prev_verified.contains(p.url()),
-                reverted: false,
-                // A reloaded chain gets a fresh rejection streak — the source
-                // may have fixed its validator in the meantime.
-                consecutive_rejects: 0,
+            .map(|p| {
+                prev_state
+                    .iter()
+                    .find(|(k, _)| *k == p.reload_key())
+                    .map(|(_, c)| c.clone())
+                    .unwrap_or(Candidate::fresh())
             })
             .collect();
         *self.pools.lock().unwrap() = pools.clone();
@@ -1153,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn replace_resets_state_and_reselects() {
+    fn replace_preserves_state_and_reselects() {
         let manager = chain(vec![
             TestEntry::node("http://a"),
             TestEntry::node("http://b"),
@@ -1163,12 +1156,15 @@ mod tests {
             manager.report_failure(0);
         }
         assert_eq!(manager.select().unwrap().index, 1);
-        // Hot-reload with the same list: state resets → back to primary.
+        // Hot-reload with the same list: unchanged entries KEEP their state —
+        // a stays on cooldown and selection remains on b (an unrelated edit
+        // must not clear strikes; see
+        // replace_preserves_state_of_unchanged_entries).
         let _ = manager.replace(vec![
             TestEntry::node("http://a"),
             TestEntry::node("http://b"),
         ]);
-        assert_eq!(manager.select().unwrap().index, 0);
+        assert_eq!(manager.select().unwrap().index, 1);
 
         // Disabling the primary live moves selection to the next entry.
         let mut pools = vec![TestEntry::node("http://a"), TestEntry::node("http://b")];
@@ -1183,6 +1179,68 @@ mod tests {
         }
         let _ = manager.replace(pools);
         assert!(manager.select().is_none());
+    }
+
+    #[test]
+    fn replace_preserves_state_of_unchanged_entries() {
+        // 2026-12-17 quality audit (xtminer F1.1): an edit to ONE pool must
+        // not clear the failover cooldowns or rejection streaks of its
+        // SIBLINGS — a validator one strike from ban must stay banned after
+        // an unrelated sibling edit, and a cooling-down pool must keep its
+        // cooldown.
+        let manager = chain(vec![
+            TestEntry::node("http://a"),
+            TestEntry::stratum("http://b", "wallet-b"),
+            TestEntry::node("http://c"),
+        ]);
+
+        // b carries a 4-strike rejection streak — one short of the ban.
+        for _ in 0..REJECT_THRESHOLD - 1 {
+            manager.report_share_rejection(1);
+        }
+
+        // Edit ONLY a (source kind + wallet → new reload key). b is untouched
+        // and must keep its streak.
+        let pools = vec![
+            TestEntry::stratum("http://a", "wallet-a-edited"),
+            TestEntry::stratum("http://b", "wallet-b"),
+            TestEntry::node("http://c"),
+        ];
+        let _ = manager.replace(pools);
+
+        // The 5th rejection must trip the ban (failover + extended cooldown).
+        assert!(manager.report_share_rejection(1).is_some());
+
+        // Prove b is now on the reject cooldown: disable a' — if b's streak
+        // had been reset by the reload, no failover would have happened and
+        // selection would land on b (index 1). With the preserved streak it
+        // must skip past banned b to c.
+        let mut pools = vec![
+            TestEntry::stratum("http://a", "wallet-a-edited"),
+            TestEntry::stratum("http://b", "wallet-b"),
+            TestEntry::node("http://c"),
+        ];
+        pools[0].enabled = false;
+        let _ = manager.replace(pools);
+        assert_eq!(manager.select().unwrap().index, 2);
+
+        // Cooldowns survive too: trip a's cooldown, then an unrelated edit of
+        // b must not clear it.
+        let manager2 = chain(vec![
+            TestEntry::node("http://a"),
+            TestEntry::stratum("http://b", "wallet-b"),
+        ]);
+        for _ in 0..FAIL_THRESHOLD {
+            manager2.report_failure(0);
+        }
+        assert_eq!(manager2.select().unwrap().index, 1);
+        let pools = vec![
+            TestEntry::node("http://a"),
+            TestEntry::stratum("http://b", "wallet-b-edited"),
+        ];
+        let _ = manager2.replace(pools);
+        // a still on cooldown → selection stays on b'.
+        assert_eq!(manager2.select().unwrap().index, 1);
     }
 
     #[test]
@@ -1251,10 +1309,16 @@ mod tests {
         }
         assert_eq!(manager.select().unwrap().index, 1);
 
-        // A config reload resets all state — c becomes selectable again (and
-        // will revert once more if it still cannot connect).
+        // An UNCHANGED reload preserves c's revert cooldown — selection stays
+        // on the working fallback. Editing c itself clears its state and makes
+        // it selectable again (and it will revert once more if still dead).
         let _ = manager.replace(vec![
             TestEntry::node("http://c"),
+            TestEntry::node("http://a"),
+        ]);
+        assert_eq!(manager.select().unwrap().index, 1);
+        let _ = manager.replace(vec![
+            TestEntry::node("http://c2"),
             TestEntry::node("http://a"),
         ]);
         assert_eq!(manager.select().unwrap().index, 0);
@@ -1483,9 +1547,10 @@ mod tests {
     }
 
     #[test]
-    fn replace_resets_the_rejection_streak() {
-        // A config reload gives a reloaded chain fresh strikes (the source
-        // may have fixed its validator in the meantime).
+    fn replace_resets_state_of_edited_entries() {
+        // Mirror image of preservation: an entry whose reload key CHANGED gets
+        // fresh state — its rejection streak does not survive the edit (the
+        // source may have fixed its validator in the meantime).
         let manager = chain(vec![
             TestEntry::node("http://a"),
             TestEntry::node("http://b"),
@@ -1493,11 +1558,12 @@ mod tests {
         for _ in 0..REJECT_THRESHOLD - 1 {
             assert_eq!(manager.report_share_rejection(0), Some(0));
         }
+        // Edit a (new URL → new reload key): its streak must NOT carry over.
         let _ = manager.replace(vec![
-            TestEntry::node("http://a"),
+            TestEntry::node("http://a-edited"),
             TestEntry::node("http://b"),
         ]);
-        // Streak reset — the same number of rejections no longer trips.
+        // Fresh strikes — the same number of rejections no longer trips.
         for _ in 0..REJECT_THRESHOLD - 1 {
             assert_eq!(manager.report_share_rejection(0), Some(0));
         }
@@ -1574,13 +1640,14 @@ mod tests {
         assert_eq!(manager.select().unwrap().index, 0); // probe: a is selected again
         assert_eq!(manager.report_share_rejection(0), Some(1)); // one strike → re-ban
 
-        // A config reload resets all state — a becomes selectable again (and
-        // will be banned once more if it still rejects).
+        // An UNCHANGED reload preserves the ban — a stays out of rotation
+        // (cooldown + streak carried over by reload key). Only an edit to a
+        // itself clears its state.
         let _ = manager.replace(vec![
             TestEntry::node("http://a"),
             TestEntry::node("http://b"),
         ]);
-        assert_eq!(manager.select().unwrap().index, 0);
+        assert_eq!(manager.select().unwrap().index, 1);
     }
 
     #[test]
