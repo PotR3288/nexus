@@ -506,6 +506,23 @@ pub fn events_limit(query: &str) -> usize {
         .clamp(1, 256)
 }
 
+/// Round a rate to two decimal places for API display — shared by every
+/// miner's summary endpoint.
+pub fn round_rate(r: f64) -> f64 {
+    (r * 100.0).round() / 100.0
+}
+
+/// Tail of `logs/miner.log` in the process cwd for the GUI log pane — shared
+/// by every miner, which writes its tracing file appender to that same
+/// relative path (see each miner's main::init_logging). Delegates to
+/// [`log_tail_of_file`].
+pub fn log_tail_response(query: &str) -> (u16, Value) {
+    let path = std::env::current_dir()
+        .map(|d| d.join("logs").join("miner.log"))
+        .unwrap_or_else(|_| std::path::PathBuf::from("logs/miner.log"));
+    log_tail_of_file(query, &path)
+}
+
 /// Tail of a log file for the GUI log pane (xtminer's /log semantics):
 /// `{"path": …, "lines": […]}`, last N lines in chronological order, N
 /// clamped to [50, 2000] with default 500. Only the tail is read — an
