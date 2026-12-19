@@ -37,10 +37,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::debug;
 
-/// What a miner's event enum must render into before the shared email
-/// channel can carry it: subject (WITHOUT the product/miner prefix — the
-/// channel adds that from `EmailChannel::product` and the miner id) and a
-/// plain-text body.
+/// What a miner's event enum must render into before a notification
+/// channel can carry it: subject (WITHOUT any product/miner prefix — the
+/// channel adds its own) and a plain-text body.
 #[derive(Debug, Clone)]
 pub struct EmailEvent {
     /// Plain subject body, e.g. "Block Accepted" (no miner/product prefix).

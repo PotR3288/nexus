@@ -59,8 +59,9 @@ pub struct DonationConfig {
     pub addresses: Vec<WeightedAddress>,
 }
 
-/// Input to [`resolve`]: wall clock (window openness) plus the rotation
-/// index (template height, or login-session counter).
+/// Input to [`resolve`]: the rotation index (template height, or
+/// login-session counter). The `now` field is vestigial — retained for API
+/// compatibility with the removed cron-window strategy but unused.
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveInput {
     pub now: SystemTime,

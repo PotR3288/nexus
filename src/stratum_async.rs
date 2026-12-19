@@ -5,14 +5,16 @@
 //! Generic machinery shared with edgecase's C29 pool client — the bounded
 //! connect, bounded handshake with leftover re-injection, select-loop task
 //! with capped reads and bounded writes, and event routing — parameterized by
-//! a [`StratumDialect`] seam. The sync `stratum` module and its consumers are
-//! untouched; nothing here is compiled (or pulled into the dependency graph)
-//! unless the `tokio` feature is enabled.
+//! a [`StratumDialect`] seam. The sync `stratum` module's protocol vocabulary
+//! (framing constants, login string, target mapping) remains shared; its sync
+//! transport was removed in favor of this async core. Nothing here is compiled
+//! (or pulled into the dependency graph) unless the `tokio` feature is enabled.
 //!
 //! Provenance: the session core is lcooke's original work, written against
 //! live C29 pools (see edgecase `docs/pool-mining-luckypool.md`) and
 //! relicensed BSD-3-Clause for nexus by the sole author (2026-11-11). The
-//! bounded-read algorithm is his own tokio port of `stratum::read_line_capped`.
+//! bounded-read algorithm is his own tokio port (the sync original was removed
+//! with the sync transport in `2282e95`).
 
 use std::future::Future;
 use std::sync::Arc;

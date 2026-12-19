@@ -487,12 +487,6 @@ pub fn schedule_restart_with_failure_prefix(failure_prefix: &str) {
         .ok();
 }
 
-/// Convenience wrapper: [`schedule_restart_with_failure_prefix`] with a bare
-/// "restart:" prefix.
-pub fn schedule_restart() {
-    schedule_restart_with_failure_prefix("restart:");
-}
-
 /// Parse the `limit=` query parameter for the /1/events feed: default 100,
 /// clamped to [1, 256] (the ring's default capacity — asking for more than
 /// the buffer holds is meaningless, and an unbounded limit would let a
