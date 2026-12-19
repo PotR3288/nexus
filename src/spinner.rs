@@ -105,11 +105,19 @@ pub fn start(label: &str) {
     }
     ACTIVE.store(true, Ordering::Relaxed);
     let label = label.to_string();
-    let h = thread::Builder::new()
+    match thread::Builder::new()
         .name("console-spinner".to_string())
         .spawn(move || spinner_loop(&label))
-        .expect("failed to spawn console spinner thread");
-    *handle = Some(h);
+    {
+        Ok(h) => *handle = Some(h),
+        Err(e) => {
+            // Thread creation can fail under resource limits (same class as
+            // audit findings 2.1/2.2): the spinner is cosmetic — degrade to a
+            // plain console instead of panicking the miner process.
+            ACTIVE.store(false, Ordering::Relaxed);
+            log::error!("Failed to spawn console spinner thread: {e}");
+        }
+    }
 }
 
 fn spinner_loop(label: &str) {
