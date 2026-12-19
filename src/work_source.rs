@@ -42,7 +42,7 @@
 //! `node` (edgecase gRPC base node), `proxy` (xtminer's xmrig_proxy), and
 //! `stratum`. The manager never branches on the kind — only drivers do.
 
-use log::{info, warn};
+use log::{error, info, warn};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -277,7 +277,6 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         );
         Self::from_pools(pools)
     }
-
 
     fn from_pools(pools: Vec<E>) -> Self {
         let candidates = pools.iter().map(|_| Candidate::fresh()).collect();
@@ -808,8 +807,8 @@ impl<E: WorkSourceEntry> PoolManager<E> {
         job_entry_identity: Arc<Mutex<Option<String>>>,
         selection_changed: Arc<AtomicBool>,
         shutdown: Arc<AtomicBool>,
-    ) -> std::thread::JoinHandle<()> {
-        std::thread::Builder::new()
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let handle = std::thread::Builder::new()
             .name("pool-selection-watch".to_string())
             .spawn(move || loop {
                 if shutdown.load(Ordering::Relaxed) {
@@ -838,8 +837,17 @@ impl<E: WorkSourceEntry> PoolManager<E> {
                     }
                 }
                 std::thread::sleep(SELECTION_WATCH_INTERVAL);
-            })
-            .expect("failed to spawn pool-selection watcher thread")
+            });
+        match handle {
+            Ok(h) => Some(h),
+            Err(e) => {
+                // Thread creation can fail under resource limits (audit finding 2.2):
+                // degrade — mid-job selection changes stop being latched instead of
+                // panicking the whole process.
+                error!("Failed to spawn pool-selection watcher thread: {e}");
+                None
+            }
+        }
     }
 
     /// Number of enabled entries in the chain.

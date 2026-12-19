@@ -227,23 +227,32 @@ where
         apply_overrides,
         loader,
     };
-    log::info!(
-        "Config hot-reload enabled: watching '{}' (poll {}s)",
-        watcher.path,
-        POLL_INTERVAL.as_secs()
-    );
-    Some(
-        std::thread::Builder::new()
-            .name("config-watch".to_string())
-            .spawn(move || loop {
-                if shutdown.load(Ordering::Relaxed) {
-                    break;
-                }
-                watcher.poll_once();
-                std::thread::sleep(POLL_INTERVAL);
-            })
-            .expect("failed to spawn config watcher thread"),
-    )
+    let watch_path = watcher.path.clone();
+    match std::thread::Builder::new()
+        .name("config-watch".to_string())
+        .spawn(move || loop {
+            if shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+            watcher.poll_once();
+            std::thread::sleep(POLL_INTERVAL);
+        }) {
+        Ok(handle) => {
+            log::info!(
+                "Config hot-reload enabled: watching '{}' (poll {}s)",
+                watch_path,
+                POLL_INTERVAL.as_secs()
+            );
+            Some(handle)
+        }
+        Err(e) => {
+            // Thread creation can fail under resource limits (audit finding 2.1):
+            // match the spawn_server pattern — hot-reload is disabled instead of
+            // panicking the whole process.
+            log::error!("Failed to spawn config watcher thread: {e}");
+            None
+        }
+    }
 }
 
 /// `{name}: {old} → {new}` when different (the shared diff-line format).
