@@ -2,7 +2,7 @@
 name = "nexus"
 version = "0.4.0"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.88"
 description = "Shared host infrastructure for xtminer and edgecase: config machinery, xmrig-compatible HTTP API core, config hot-reload watcher, notifications dispatcher, stratum framing."
 license = "BSD-3-Clause"
 

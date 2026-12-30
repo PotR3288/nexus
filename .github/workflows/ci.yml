@@ -5,9 +5,12 @@
 # --all-features exercises the optional `tokio` feature (stratum_async), which
 # sync-only local builds never touch.
 #   - fmt + clippy (0 warnings, -D warnings) + tests on Linux, stable toolchain
-#   - MSRV 1.87 test leg (rust-version in Cargo.toml)
+#   - MSRV 1.88 test leg (rust-version in Cargo.toml)
 #   - native Windows MSVC leg: cfg(windows) paths (terminal SGR handling etc.)
 #     are compiled and tested under real MSVC on every PR or manual run.
+#   - macOS cross-compile legs (x86_64 + aarch64 darwin via cargo-zigbuild):
+#     compile-only gate for cfg(darwin) code paths, so a broken Mac target is
+#     caught here instead of in a consumer's release build.
 
 name: ci
 
@@ -21,6 +24,7 @@ concurrency:
 
 jobs:
   linux:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux]
     steps:
       - uses: actions/checkout@v4
@@ -34,12 +38,13 @@ jobs:
       - name: test (stable, all features)
         run: cargo test --all-features
 
-      - name: MSRV 1.87
+      - name: MSRV 1.88
         run: |
-          rustup toolchain install 1.87 --profile minimal
-          cargo +1.87 test --all-features
+          rustup toolchain install 1.88 --profile minimal
+          cargo +1.88 test --all-features
 
   windows-msvc:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Windows]
     steps:
       - uses: actions/checkout@v4
@@ -51,3 +56,32 @@ jobs:
       - name: test (native Windows, MSVC)
         shell: pwsh
         run: cargo test --all-features
+
+  # -- macOS cross-compile gate (no macOS runner needed; zig bundles the sysroots) --
+  macos-cross:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, Linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { rust_target: x86_64-apple-darwin }
+          - { rust_target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain + zigbuild
+        run: |
+          rustup update stable || rustup install stable && rustup default stable
+          rustup target add ${{ matrix.rust_target }}
+          pip install cargo-zigbuild ziglang
+
+      # Compile-only gate: proves the cfg(darwin) paths build as the library
+      # both consumers link. No packaging, no upload.
+      - name: Build (release, cross-compiled for macOS)
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+        run: cargo zigbuild --release --all-features --target ${{ matrix.rust_target }}
+
+      - name: Verify artifact type
+        run: file target/${{ matrix.rust_target }}/release/libnexus.rlib

@@ -39,3 +39,9 @@ crate builds the synchronous pieces only.
 ## License
 
 BSD-3-Clause. See [LICENSE](LICENSE).
+
+This repository carries no separate third-party notices file: nexus is a library,
+built into the two miners that consume it, and each of them publishes a generated
+`THIRD_PARTY_NOTICES.md` covering its full dependency graph, nexus's transitive
+crates included. Anyone linking nexus outside those projects should generate the
+same file with `cargo about`.
