@@ -1,13 +1,14 @@
-# Manual/PR quality gate (same shape as xtminer/edgecase ci.yml). Runs on pull
-# requests and workflow_dispatch only; master pushes do not spend Actions
-# minutes, so run it by hand before tagging. This is a library consumed by both
+# Quality gate (same shape as xtminer/edgecase ci.yml). Runs on pushes to main,
+# pull requests and workflow_dispatch; self-hosted runners spend no Actions
+# minutes. Fork PRs are skipped by each job's guard: untrusted code must not run
+# with this account's toolchains and caches. This is a library consumed by both
 # miners via git pin, so the gate must cover what consumers actually compile:
 # --all-features exercises the optional `tokio` feature (stratum_async), which
 # sync-only local builds never touch.
 #   - fmt + clippy (0 warnings, -D warnings) + tests on Linux, stable toolchain
 #   - MSRV 1.88 test leg (rust-version in Cargo.toml)
 #   - native Windows MSVC leg: cfg(windows) paths (terminal SGR handling etc.)
-#     are compiled and tested under real MSVC on every PR or manual run.
+#     are compiled and tested under real MSVC on every push, PR or manual run.
 #   - macOS cross-compile legs (x86_64 + aarch64 darwin via cargo-zigbuild):
 #     compile-only gate for cfg(darwin) code paths, so a broken Mac target is
 #     caught here instead of in a consumer's release build.
@@ -15,6 +16,8 @@
 name: ci
 
 on:
+  push:
+    branches: [main]
   pull_request: {}
   workflow_dispatch: {}
 
@@ -24,7 +27,7 @@ concurrency:
 
 jobs:
   linux:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux]
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +47,7 @@ jobs:
           cargo +1.88 test --all-features
 
   windows-msvc:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Windows]
     steps:
       - uses: actions/checkout@v4
@@ -59,7 +62,7 @@ jobs:
 
   # -- macOS cross-compile gate (no macOS runner needed; zig bundles the sysroots) --
   macos-cross:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, Linux]
     strategy:
       fail-fast: false
