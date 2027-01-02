@@ -238,6 +238,19 @@ pub enum PermPolicy {
     CreateNew,
 }
 
+/// Directory a config write lands in: the path's parent, or `.` for a bare
+/// filename (`-c config.toml`), which means the process CWD. Split out from
+/// [`atomic_replace`] so the resolution is testable without moving the process
+/// cwd — tests run as threads in one process, so a cwd swap is visible to
+/// every other test.
+fn parent_dir_of(path: &Path) -> &Path {
+    // An empty parent (bare filename like `config.toml`) means CWD, so fsync
+    // that, don't skip it.
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Atomically replace `path` with `content`: a unique temp file in the same
 /// directory as the target, permissions applied to the TEMP before rename per
 /// [`PermPolicy`], fsync of the file before rename, preservation of an
@@ -258,12 +271,7 @@ pub fn atomic_replace(
     policy: PermPolicy,
     tag: &str,
 ) -> Result<(), String> {
-    // An empty parent (bare filename like `config.toml`) means CWD, so fsync
-    // that, don't skip it.
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    let dir = parent_dir_of(path);
     let stem = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -656,23 +664,21 @@ pass = "***"
     }
 
     #[test]
-    fn atomic_replace_relative_path_targets_cwd() {
-        // A bare filename (empty parent) must still work: the dir fsync falls
-        // back to CWD instead of being skipped.
-        let dir = tempfile::tempdir().unwrap();
-        let prev = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
-        let result = atomic_replace(
-            Path::new("rel.toml"),
-            b"r = 1\n",
-            PermPolicy::PreserveExisting,
-            "test",
-        );
-        std::env::set_current_dir(prev).unwrap();
-        result.unwrap();
+    fn bare_filename_resolves_to_cwd_for_the_dir_fsync() {
+        // A bare filename (empty parent) must resolve to CWD, so the dir fsync
+        // is not skipped. Asserted on the resolution itself: proving it through
+        // atomic_replace would mean set_current_dir, and the process cwd is
+        // shared with every other test thread.
+        assert_eq!(parent_dir_of(Path::new("rel.toml")), Path::new("."));
+        assert_eq!(parent_dir_of(Path::new("./rel.toml")), Path::new("."));
+        // A real parent is used as-is, absolute or relative.
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("rel.toml")).unwrap(),
-            "r = 1\n"
+            parent_dir_of(Path::new("/etc/edgecase/config.toml")),
+            Path::new("/etc/edgecase")
+        );
+        assert_eq!(
+            parent_dir_of(Path::new("conf/config.toml")),
+            Path::new("conf")
         );
     }
 
